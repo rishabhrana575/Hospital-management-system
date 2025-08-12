@@ -1,0 +1,250 @@
+/**************************************************************
+ * hospital_management.sql
+ * Hospital Management System (MySQL)
+ * - Schema, sample data, views, stored procedures, triggers
+ * - Run in MySQL / MariaDB
+ **************************************************************/
+
+DROP DATABASE IF EXISTS hospital_db;
+CREATE DATABASE hospital_db;
+USE hospital_db;
+
+-- === Patients table ===
+CREATE TABLE Patients (
+    patient_id INT AUTO_INCREMENT PRIMARY KEY,
+    first_name VARCHAR(50) NOT NULL,
+    last_name VARCHAR(50),
+    gender ENUM('Male','Female','Other') DEFAULT 'Other',
+    dob DATE,
+    phone VARCHAR(20),
+    email VARCHAR(100),
+    address TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- === Doctors table ===
+CREATE TABLE Doctors (
+    doctor_id INT AUTO_INCREMENT PRIMARY KEY,
+    first_name VARCHAR(50) NOT NULL,
+    last_name VARCHAR(50),
+    specialization VARCHAR(100),
+    phone VARCHAR(20),
+    email VARCHAR(100),
+    room_no VARCHAR(10),
+    available BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- === Appointments table ===
+CREATE TABLE Appointments (
+    appointment_id INT AUTO_INCREMENT PRIMARY KEY,
+    patient_id INT NOT NULL,
+    doctor_id INT NOT NULL,
+    appointment_date DATETIME NOT NULL,
+    reason VARCHAR(255),
+    status ENUM('Scheduled','Completed','Cancelled','No-Show') DEFAULT 'Scheduled',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (patient_id) REFERENCES Patients(patient_id) ON DELETE CASCADE,
+    FOREIGN KEY (doctor_id) REFERENCES Doctors(doctor_id) ON DELETE CASCADE,
+    UNIQUE KEY ux_doctor_slot (doctor_id, appointment_date)
+);
+
+-- === MedicalRecords table ===
+CREATE TABLE MedicalRecords (
+    record_id INT AUTO_INCREMENT PRIMARY KEY,
+    patient_id INT NOT NULL,
+    doctor_id INT,
+    appointment_id INT,
+    diagnosis TEXT,
+    prescriptions TEXT,
+    notes TEXT,
+    record_date DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (patient_id) REFERENCES Patients(patient_id) ON DELETE CASCADE,
+    FOREIGN KEY (doctor_id) REFERENCES Doctors(doctor_id) ON DELETE SET NULL,
+    FOREIGN KEY (appointment_id) REFERENCES Appointments(appointment_id) ON DELETE SET NULL
+);
+
+-- === Billing table ===
+CREATE TABLE Billing (
+    bill_id INT AUTO_INCREMENT PRIMARY KEY,
+    patient_id INT NOT NULL,
+    appointment_id INT,
+    amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+    tax DECIMAL(10,2) DEFAULT 0.00,
+    discount DECIMAL(10,2) DEFAULT 0.00,
+    total DECIMAL(10,2) AS (ROUND(amount + tax - discount, 2)) STORED,
+    status ENUM('Unpaid','Paid','Refunded') DEFAULT 'Unpaid',
+    issued_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    paid_at TIMESTAMP NULL DEFAULT NULL,
+    FOREIGN KEY (patient_id) REFERENCES Patients(patient_id) ON DELETE CASCADE,
+    FOREIGN KEY (appointment_id) REFERENCES Appointments(appointment_id) ON DELETE SET NULL
+);
+
+-- Indexes for performance
+CREATE INDEX idx_patients_phone ON Patients(phone);
+CREATE INDEX idx_doctors_specialization ON Doctors(specialization);
+CREATE INDEX idx_appointments_date ON Appointments(appointment_date);
+CREATE INDEX idx_billing_status ON Billing(status);
+
+-- === Sample data ===
+INSERT INTO Patients (first_name, last_name, gender, dob, phone, email, address)
+VALUES
+('Ravi', 'Kumar', 'Male', '1988-03-12', '9876543210', 'ravi.k@example.com', 'Delhi, India'),
+('Anjali', 'Sharma', 'Female', '1992-07-01', '9876501234', 'anjali.s@example.com', 'Noida, India');
+
+INSERT INTO Doctors (first_name, last_name, specialization, phone, email, room_no, available)
+VALUES
+('Dr. Amit', 'Verma', 'Cardiology', '9123456789', 'amit.verma@hospital.com', '201', TRUE),
+('Dr. Priya', 'Singh', 'General Medicine', '9123456790', 'priya.singh@hospital.com', '105', TRUE);
+
+-- Create two appointments
+INSERT INTO Appointments (patient_id, doctor_id, appointment_date, reason)
+VALUES
+(1, 1, '2025-08-15 10:00:00', 'Chest pain follow-up'),
+(2, 2, '2025-08-15 11:30:00', 'Fever and cough');
+
+-- Medical record example
+INSERT INTO MedicalRecords (patient_id, doctor_id, appointment_id, diagnosis, prescriptions, notes)
+VALUES
+(1, 1, 1, 'Stable angina', 'Aspirin 75mg daily; Nitroglycerin as needed', 'Advise lifestyle changes'),
+(2, 2, 2, 'Upper respiratory infection', 'Paracetamol SOS; Cough syrup', 'Hydrate well');
+
+-- Billing example
+INSERT INTO Billing (patient_id, appointment_id, amount, tax, discount, status)
+VALUES
+(1, 1, 1500.00, 135.00, 0.00, 'Unpaid'),
+(2, 2, 500.00, 45.00, 50.00, 'Unpaid');
+
+-- === Views ===
+-- View showing upcoming appointments with patient & doctor names
+CREATE VIEW vw_upcoming_appointments AS
+SELECT
+    a.appointment_id,
+    a.appointment_date,
+    CONCAT(p.first_name, ' ', IFNULL(p.last_name,'')) AS patient_name,
+    CONCAT(d.first_name, ' ', IFNULL(d.last_name,'')) AS doctor_name,
+    d.specialization,
+    a.reason,
+    a.status
+FROM Appointments a
+JOIN Patients p ON a.patient_id = p.patient_id
+JOIN Doctors d ON a.doctor_id = d.doctor_id
+WHERE a.appointment_date >= NOW()
+ORDER BY a.appointment_date;
+
+-- View for unpaid bills
+CREATE VIEW vw_unpaid_bills AS
+SELECT b.bill_id, b.patient_id, CONCAT(p.first_name,' ',IFNULL(p.last_name,'')) AS patient_name,
+       b.amount, b.tax, b.discount, b.total, b.status, b.issued_at
+FROM Billing b
+JOIN Patients p ON b.patient_id = p.patient_id
+WHERE b.status = 'Unpaid';
+
+-- === Stored Procedures ===
+
+-- Procedure: Book an appointment (basic checks)
+DELIMITER $$
+CREATE PROCEDURE sp_book_appointment (
+    IN in_patient_id INT,
+    IN in_doctor_id INT,
+    IN in_appointment_datetime DATETIME,
+    IN in_reason VARCHAR(255),
+    OUT out_appointment_id INT,
+    OUT out_message VARCHAR(255)
+)
+BEGIN
+    DECLARE conflict_count INT DEFAULT 0;
+    DECLARE doctor_exists INT DEFAULT 0;
+
+    SELECT COUNT(*) INTO doctor_exists FROM Doctors WHERE doctor_id = in_doctor_id;
+    IF doctor_exists = 0 THEN
+        SET out_appointment_id = NULL;
+        SET out_message = 'Doctor not found';
+        LEAVE sp_book_appointment;
+    END IF;
+
+    -- Check doctor availability for the exact slot
+    SELECT COUNT(*) INTO conflict_count
+    FROM Appointments
+    WHERE doctor_id = in_doctor_id AND appointment_date = in_appointment_datetime AND status = 'Scheduled';
+
+    IF conflict_count > 0 THEN
+        SET out_appointment_id = NULL;
+        SET out_message = 'Selected time slot is already booked';
+    ELSE
+        INSERT INTO Appointments (patient_id, doctor_id, appointment_date, reason)
+        VALUES (in_patient_id, in_doctor_id, in_appointment_datetime, in_reason);
+        SET out_appointment_id = LAST_INSERT_ID();
+        SET out_message = 'Appointment booked successfully';
+    END IF;
+END$$
+DELIMITER ;
+
+-- Procedure: Generate bill for appointment
+DELIMITER $$
+CREATE PROCEDURE sp_generate_bill (
+    IN in_patient_id INT,
+    IN in_appointment_id INT,
+    IN in_amount DECIMAL(10,2),
+    IN in_tax DECIMAL(10,2),
+    IN in_discount DECIMAL(10,2),
+    OUT out_bill_id INT
+)
+BEGIN
+    INSERT INTO Billing (patient_id, appointment_id, amount, tax, discount, status)
+    VALUES (in_patient_id, in_appointment_id, in_amount, in_tax, in_discount, 'Unpaid');
+    SET out_bill_id = LAST_INSERT_ID();
+END$$
+DELIMITER ;
+
+-- Procedure: Pay bill
+DELIMITER $$
+CREATE PROCEDURE sp_pay_bill (
+    IN in_bill_id INT
+)
+BEGIN
+    UPDATE Billing
+    SET status = 'Paid', paid_at = NOW()
+    WHERE bill_id = in_bill_id AND status = 'Unpaid';
+END$$
+DELIMITER ;
+
+-- === Triggers ===
+
+-- After an appointment is marked 'Completed', create a default medical record if not present
+DELIMITER $$
+CREATE TRIGGER trg_after_appointment_update
+AFTER UPDATE ON Appointments
+FOR EACH ROW
+BEGIN
+    IF NEW.status = 'Completed' THEN
+        -- If no record exists for this appointment, insert a stub record
+        IF (SELECT COUNT(*) FROM MedicalRecords WHERE appointment_id = NEW.appointment_id) = 0 THEN
+            INSERT INTO MedicalRecords (patient_id, doctor_id, appointment_id, diagnosis, notes)
+            VALUES (NEW.patient_id, NEW.doctor_id, NEW.appointment_id, 'Diagnosis pending', 'Auto-generated record - fill details');
+        END IF;
+    END IF;
+END$$
+DELIMITER ;
+
+-- === Example usage queries ===
+-- 1) Show upcoming appointments
+-- SELECT * FROM vw_upcoming_appointments;
+
+-- 2) Book appointment using stored procedure (example)
+-- CALL sp_book_appointment(1, 2, '2025-08-20 14:00:00', 'Routine checkup', @apt_id, @msg);
+-- SELECT @apt_id AS appointment_id, @msg AS message;
+
+-- 3) Generate bill for appointment
+-- CALL sp_generate_bill(1, 1, 1500.00, 135.00, 0.00, @billid);
+-- SELECT @billid;
+
+-- 4) Pay bill
+-- CALL sp_pay_bill(1);
+
+-- 5) View unpaid bills
+-- SELECT * FROM vw_unpaid_bills;
+
+-- === Helpful cleanup (for testing) ===
+-- To drop everything:
+-- DROP DATABASE hospital_db;
